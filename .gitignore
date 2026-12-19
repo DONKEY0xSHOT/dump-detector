@@ -1,0 +1,5 @@
+# Build output and local Visual Studio files
+bin/
+obj/
+.vs/
+*.user
