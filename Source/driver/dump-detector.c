@@ -26,7 +26,7 @@ static KEVENT g_Stop;
 // The watching thread, which must exit before we unload
 static PETHREAD g_Thread;
 
-// Times a read of memory (fast means it was cached) & flushes it, so only a new read caches it again
+// Times a read of memory (fast means it was cached)
 static ULONG64 DdTimeRead(_In_ const volatile UCHAR *Address)
 {
 
@@ -37,10 +37,15 @@ static ULONG64 DdTimeRead(_In_ const volatile UCHAR *Address)
     _mm_lfence();
     (void)*Address;
     _mm_lfence();
-    const ULONG64 end = __rdtsc();
+    return __rdtsc() - start;
+}
 
-    _mm_clflush((const void *)Address);
-    return end - start;
+// Times a read of memory & flushes it, so only a new read caches it again
+static ULONG64 DdTimeAndFlush(_In_ const UCHAR *Address)
+{
+    const ULONG64 cycles = DdTimeRead(Address);
+    _mm_clflush(Address);
+    return cycles;
 }
 
 // Finds the read time that tells cache from RAM on this PC - three quarters of its fastest RAM read
@@ -49,10 +54,14 @@ static ULONG64 DdCalibrate(void)
     const UCHAR *probe = g_Canaries[0] + DD_PROBE_OFFSET;
 
     // The first read only flushes the canary, so all the timed ones come from RAM
-    DdTimeRead(probe);
+    DdTimeAndFlush(probe);
     ULONG64 fastest = MAXULONG64;
-    for (ULONG i = 0; i < DD_CALIBRATION_READS; i++) {
-        fastest = min(fastest, DdTimeRead(probe));
+    for (ULONG i = 0; i < DD_CALIBRATION_PAIRS; i++) {
+
+        // Go by the slower read of each pair, so a single odd one doesn't count
+        const ULONG64 first = DdTimeAndFlush(probe);
+        const ULONG64 second = DdTimeAndFlush(probe);
+        fastest = min(fastest, max(first, second));
     }
 
     return fastest / 4 * 3;
@@ -63,7 +72,7 @@ static const UCHAR *DdFindReadCanaries(_In_ ULONG64 Threshold, _Out_writes_(g_Ca
 {
     const UCHAR *last = NULL;
     for (ULONG i = 0; i < g_CanaryCount; i++) {
-        Read[i] = DdTimeRead(g_Canaries[i] + DD_PROBE_OFFSET) < Threshold;
+        Read[i] = DdTimeAndFlush(g_Canaries[i] + DD_PROBE_OFFSET) < Threshold;
         if (Read[i]) {
             last = g_Canaries[i];
         }
@@ -125,7 +134,7 @@ static ULONG_PTR DdNoteCpu(ULONG_PTR Argument)
         // Load the address translation first, so only the read itself is timed
         _mm_clflush(snapshot->Canary + DD_PROBE_OFFSET);
 
-        // Give each CPU its own line, two lines apart, since reading one may also cache the one next to it
+        // Spread the CPUs across the page, two lines apart, since reading one may also cache the one next to it
         snapshot->Cpus[cpu].Pid = HandleToULong(PsGetCurrentProcessId());
         snapshot->Cpus[cpu].Cycles = (ULONG)DdTimeRead(snapshot->Canary + (cpu * 128 + 64) % PAGE_SIZE);
     }
@@ -134,13 +143,18 @@ static ULONG_PTR DdNoteCpu(ULONG_PTR Argument)
 }
 
 // Finds who may have just read a canary & returns how many CPUs they could have done it on
-static ULONG DdFindSuspects(_In_ const UCHAR *Canary, _Out_writes_(DD_MAX_CPUS) ULONG *Suspects)
+static ULONG DdFindSuspects(_In_ const UCHAR *Canary, _Inout_updates_(DD_MAX_SUSPECTS) ULONG *Suspects)
 {
-    DD_SNAPSHOT snapshot = { .Canary = Canary };
+
+    // Static, as it's too big for a kernel stack
+    static DD_SNAPSHOT snapshot;
+    snapshot.Canary = Canary;
     KeIpiGenericCall(DdNoteCpu, (ULONG_PTR)&snapshot);
 
-    // Flush the line we check, so we can't mistake our own reads for a new one
-    _mm_clflush(Canary + DD_PROBE_OFFSET);
+    // Flush the canary only once all CPUs are done, since some share a line & would erase each other's evidence
+    for (ULONG offset = 0; offset < PAGE_SIZE; offset += SYSTEM_CACHE_ALIGNMENT_SIZE) {
+        _mm_clflush(Canary + offset);
+    }
 
     ULONG fastest = MAXULONG;
     for (ULONG cpu = 0; cpu < DD_MAX_CPUS; cpu++) {
@@ -152,9 +166,12 @@ static ULONG DdFindSuspects(_In_ const UCHAR *Canary, _Out_writes_(DD_MAX_CPUS) 
     // Suspect whatever ran on the fastest CPUs, as the one that read the canary still has it in its private cache
     ULONG fastCpus = 0;
     for (ULONG cpu = 0; cpu < DD_MAX_CPUS; cpu++) {
-        const BOOLEAN fast = snapshot.Cpus[cpu].Cycles - fastest <= DD_SAME_SPEED;
-        Suspects[cpu] = fast ? snapshot.Cpus[cpu].Pid : 0;
-        fastCpus += fast;
+        if (snapshot.Cpus[cpu].Cycles - fastest <= DD_SAME_SPEED) {
+            if (fastCpus < DD_MAX_SUSPECTS) {
+                Suspects[fastCpus] = snapshot.Cpus[cpu].Pid;
+            }
+            fastCpus++;
+        }
     }
 
     return fastCpus;
@@ -166,12 +183,13 @@ static ULONG DdCountVotes(_In_ const DD_DUMP *Dump, _In_ ULONG Pid)
     ULONG votes = 0;
     for (ULONG read = 0; read < DD_ALERT_READS; read++) {
         BOOLEAN suspected = FALSE;
-        for (ULONG cpu = 0; cpu < DD_MAX_CPUS; cpu++) {
-            suspected |= Dump->Suspects[read][cpu] == Pid;
+        for (ULONG i = 0; i < DD_MAX_SUSPECTS; i++) {
+            suspected |= Dump->Suspects[read][i] == Pid;
         }
 
+        // This comes to 0 if too many CPUs may have made the read
         if (suspected) {
-            votes += DD_MAX_CPUS / Dump->FastCpus[read];
+            votes += DD_MAX_SUSPECTS / Dump->FastCpus[read];
         }
     }
 
@@ -182,10 +200,10 @@ static ULONG DdCountVotes(_In_ const DD_DUMP *Dump, _In_ ULONG Pid)
 static ULONG DdFindDumper(_In_ const DD_DUMP *Dump)
 {
     ULONG dumper = 0;
-    ULONG most = DD_MAX_CPUS;
+    ULONG most = DD_MAX_SUSPECTS;
     for (ULONG read = 0; read < DD_ALERT_READS; read++) {
-        for (ULONG cpu = 0; cpu < DD_MAX_CPUS; cpu++) {
-            const ULONG pid = Dump->Suspects[read][cpu];
+        for (ULONG i = 0; i < DD_MAX_SUSPECTS; i++) {
+            const ULONG pid = Dump->Suspects[read][i];
 
             // Skip idle CPUs & the System process, which we run in
             if (pid == 0 || pid == HandleToULong(PsGetCurrentProcessId())) {
