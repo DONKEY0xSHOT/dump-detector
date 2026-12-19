@@ -18,7 +18,7 @@ Successfully tested against WinPmem (all 3 acquisition methods), DumpIt and FTK 
 4. **Alert** - After 24 reads, the driver sends the PID with the most votes to `dump-detector-alert.exe`, which pops up an alert.
 
 ## Usage
-On a test machine with test signing on (`bcdedit /set testsigning on`, then reboot), from the `Release` folder:
+On a test machine with test signing on (`bcdedit /set testsigning on`, then reboot), from the latest `Release`:
 
 1. Run `install.cmd` as admin
 2. Run `dump-detector-alert.exe` and keep it open
