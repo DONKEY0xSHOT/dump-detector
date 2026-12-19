@@ -21,8 +21,8 @@
 // Which byte of a canary to time (one per page, since reading more would prefetch the rest)
 #define DD_PROBE_OFFSET 0x800
 
-// How many reads to time when measuring how fast this PC's memory is - about 10 ms
-#define DD_CALIBRATION_READS 100000
+// How many pairs of reads to time this PC's memory with - about 250 ms, so an idle CPU has time to speed up
+#define DD_CALIBRATION_PAIRS 1000000
 
 // How often to check the canaries
 #define DD_CHECK_INTERVAL DD_MS
@@ -42,8 +42,11 @@
 // How long to wait for a busy alert app - less than DD_PAUSE, so it can't make us ignore reads
 #define DD_ALERT_TIMEOUT (50 * DD_MS)
 
-// How many CPUs to look for the dumping process on
-#define DD_MAX_CPUS 64
+// How many CPUs to look for the dumping process on - the most that Windows supports
+#define DD_MAX_CPUS 2048
+
+// How many equally fast CPUs to suspect at once, since more than that say nothing about who read the canary
+#define DD_MAX_SUSPECTS 16
 
 // How many CPU cycles apart two reads can be & still count as equally fast
 #define DD_SAME_SPEED 10
@@ -74,7 +77,7 @@ typedef struct DD_DUMP {
     ULONGLONG LastRead;
 
     // The PIDs that may have made each of its first reads, used to find the dumping process
-    ULONG Suspects[DD_ALERT_READS][DD_MAX_CPUS];
+    ULONG Suspects[DD_ALERT_READS][DD_MAX_SUSPECTS];
 
     // How many CPUs were about as fast as the fastest one at each of these reads
     ULONG FastCpus[DD_ALERT_READS];
